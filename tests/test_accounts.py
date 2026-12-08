@@ -335,3 +335,25 @@ def test_password_reset_signs_out_every_session(client, account):
     assert client.get("/auth/me").status_code == 401
     assert stolen.get("/auth/me").status_code == 401
     assert client.post("/auth/login", json={"email": account["email"], "password": new_password}).status_code == 200
+
+
+def test_design_name_over_500_characters_is_refused(client, account, mas_document):
+    """ABT #3493 follow-up: create and rename refuse a name over 500
+    characters with 422 and the fixed code 'design_name_too_long'; 500 is
+    accepted, and sending the stored name back on a save is not a rename."""
+    too_long = "n" * 501
+    created = client.post("/designs", json={"name": too_long, "mas": mas_document})
+    assert created.status_code == 422, created.text
+    assert created.json()["detail"]["code"] == "design_name_too_long"
+    assert created.json()["detail"]["max_length"] == 500
+
+    design = client.post("/designs", json={"name": "n" * 500, "mas": mas_document})
+    assert design.status_code == 200, design.text
+    design = design.json()
+
+    renamed = client.put(f"/designs/{design['id']}", json={"name": too_long})
+    assert renamed.status_code == 422, renamed.text
+    assert renamed.json()["detail"]["code"] == "design_name_too_long"
+    assert client.get(f"/designs/{design['id']}").json()["name"] == "n" * 500
+
+    assert client.put(f"/designs/{design['id']}", json={"name": "n" * 500}).status_code == 200

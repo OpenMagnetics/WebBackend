@@ -30,6 +30,11 @@ router = APIRouter(prefix="/designs", tags=["designs"])
 MAX_DESIGNS_PER_USER = 10000
 MAX_REVISIONS_PER_DESIGN = 50
 MAX_DESIGN_BYTES = 2 * 1024 * 1024
+# Longest design name accepted on create and rename, in characters (after
+# trimming). Names stored before this limit existed stay as they are.
+MAX_DESIGN_NAME_LENGTH = 500
+# Fixed error code for the refusal: clients decide on it, never on the text.
+DESIGN_NAME_TOO_LONG = "design_name_too_long"
 
 
 class DesignIn(BaseModel):
@@ -42,6 +47,19 @@ class DesignUpdateIn(BaseModel):
     name: str | None = None
     mas: dict | None = None
     engine_version: str | None = None
+
+
+def _checked_name(raw: str) -> str:
+    name = raw.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Design name must not be empty")
+    if len(name) > MAX_DESIGN_NAME_LENGTH:
+        raise HTTPException(status_code=422, detail={
+            "code": DESIGN_NAME_TOO_LONG,
+            "message": f"Design name is {len(name)} characters; the limit is {MAX_DESIGN_NAME_LENGTH}",
+            "max_length": MAX_DESIGN_NAME_LENGTH,
+        })
+    return name
 
 
 def _canonical_hash(mas: dict) -> str:
@@ -134,9 +152,7 @@ def list_designs(org: str | None = None,
 def create_design(data: DesignIn, org: str | None = None,
                   user: User = Depends(current_user), db: OrmSession = Depends(get_db)):
     owner_user_id, owner_org_id, _ = resolve_owner(db, user, org, minimum="member")
-    name = data.name.strip()
-    if not name:
-        raise HTTPException(status_code=422, detail="Design name must not be empty")
+    name = _checked_name(data.name)
     owner_filter = (Design.owner_user_id == owner_user_id) if owner_org_id is None \
         else (Design.owner_org_id == owner_org_id)
     count = (db.query(func.count(Design.id))
@@ -190,11 +206,10 @@ def update_design(design_id: str, data: DesignUpdateIn,
                   user: User = Depends(current_user), db: OrmSession = Depends(get_db)):
     design = _get_own_design(db, user, design_id)
 
-    if data.name is not None:
-        name = data.name.strip()
-        if not name:
-            raise HTTPException(status_code=422, detail="Design name must not be empty")
-        design.name = name
+    # Sending the stored name back is not a rename: a design saved before the
+    # name limit existed keeps its long name and can still be saved.
+    if data.name is not None and data.name.strip() != design.name:
+        design.name = _checked_name(data.name)
 
     unchanged = False
     schema_errors = []
