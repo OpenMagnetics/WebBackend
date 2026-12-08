@@ -267,6 +267,27 @@ def test_export_zip(client, account, mas_document):
     assert any(n.startswith("designs/Export me-") for n in names)
 
 
+def test_export_with_very_long_design_name(client, account, mas_document):
+    """ABT #3493: a design name longer than a zip entry name can hold (65535
+    bytes; here 80000 UTF-8 bytes) made GET /me/export answer 500. The export
+    must succeed, every file name must fit one file-system path component
+    (255 bytes), and the full name must still be in the export."""
+    long_name = "\u00fc" * 40000
+    created = client.post("/designs", json={"name": long_name, "mas": mas_document})
+    assert created.status_code == 200, created.text
+    design_id = created.json()["id"]
+
+    response = client.get("/me/export")
+    assert response.status_code == 200, response.text
+    archive = zipfile.ZipFile(io.BytesIO(response.content))
+    for name in archive.namelist():
+        assert len(name.rsplit("/", 1)[-1].encode("utf-8")) <= 255, name[:80]
+    index = json.loads(archive.read("designs.json"))["designs"]
+    entry = next(e for e in index if e["id"] == design_id)
+    assert entry["name"] == long_name
+    assert json.loads(archive.read(entry["file"])) == mas_document
+
+
 def test_delete_account_cascades(client, mas_document):
     email = f"pytest-{uuid.uuid4().hex[:12]}@example.com"
     password = "pytest-password-1"

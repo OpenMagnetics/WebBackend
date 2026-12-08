@@ -107,6 +107,24 @@ def put_settings(data: SettingsIn, user: User = Depends(current_user), db: OrmSe
     return {"settings": row.settings, "updated_at": row.updated_at.isoformat()}
 
 
+# One path component on every common file system (ext4, NTFS, APFS) holds at
+# most 255 bytes, and a zip entry name at most 65535. Design names have no
+# length limit, so the exported file name keeps a prefix of the name and the
+# design id (which makes it unique); designs.json carries the full name.
+MAX_EXPORT_FILE_NAME_BYTES = 255
+
+
+def _design_file_name(design: Design) -> str:
+    suffix = f"-{design.id}.json"
+    budget = MAX_EXPORT_FILE_NAME_BYTES - len(suffix.encode("utf-8"))
+    safe_name = "".join(c if c.isalnum() or c in "-_ " else "_" for c in design.name).strip() or "design"
+    encoded = safe_name.encode("utf-8")
+    if len(encoded) > budget:
+        # Cut on a character boundary, never inside a multi-byte character.
+        safe_name = encoded[:budget].decode("utf-8", errors="ignore").rstrip() or "design"
+    return f"{safe_name}{suffix}"
+
+
 @router.get("/export")
 def export_everything(user: User = Depends(current_user), db: OrmSession = Depends(get_db)):
     """Everything the account holds, as a zip of MAS JSON files — the GDPR
@@ -127,6 +145,7 @@ def export_everything(user: User = Depends(current_user), db: OrmSession = Depen
         designs = (db.query(Design)
                    .filter(Design.owner_user_id == user.id, Design.deleted_at.is_(None))
                    .all())
+        index = []
         for design in designs:
             latest = (db.query(DesignRevision)
                       .filter(DesignRevision.design_id == design.id)
@@ -135,8 +154,18 @@ def export_everything(user: User = Depends(current_user), db: OrmSession = Depen
             if latest is None:
                 raise HTTPException(status_code=500,
                                     detail=f"Design {design.id} has no revisions — data integrity error")
-            safe_name = "".join(c if c.isalnum() or c in "-_ " else "_" for c in design.name).strip() or "design"
-            archive.writestr(f"designs/{safe_name}-{design.id}.json", json.dumps(latest.mas, indent=2))
+            file_name = _design_file_name(design)
+            archive.writestr(f"designs/{file_name}", json.dumps(latest.mas, indent=2))
+            index.append({
+                "id": str(design.id),
+                "name": design.name,
+                "file": f"designs/{file_name}",
+                "revision": latest.revision,
+                "created_at": design.created_at.isoformat(),
+                "updated_at": design.updated_at.isoformat(),
+            })
+        # The full design names live here: a file name has to be shortened.
+        archive.writestr("designs.json", json.dumps({"designs": index}, indent=2))
 
     buffer.seek(0)
     stamp = datetime.date.today().isoformat()
