@@ -19,7 +19,7 @@ from ..db import get_db
 from ..models import EmailToken, User
 from ..ratelimit import limit
 from ..security import (
-    clear_session_cookie, create_session, current_user, destroy_other_sessions,
+    clear_session_cookie, create_session, current_user, destroy_all_sessions, destroy_other_sessions,
     destroy_session, hash_password, set_session_cookie, verify_password,
 )
 
@@ -223,4 +223,5 @@ def reset_password(data: ResetPasswordIn, db: OrmSession = Depends(get_db)):
     user = _consume_email_token(db, data.token, "reset")
     user.password_hash = hash_password(data.new_password)
     db.commit()
+    destroy_all_sessions(db, user)
     return {"status": "password_reset"}

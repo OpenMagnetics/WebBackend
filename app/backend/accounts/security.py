@@ -86,6 +86,14 @@ def destroy_session(db: OrmSession, request: Request):
         db.commit()
 
 
+def destroy_all_sessions(db: OrmSession, user: User):
+    """Kill every session of the user. A password reset proves only control of
+    the mailbox, so no existing session may survive it: whoever held a stolen
+    session must be signed out by the reset."""
+    db.query(AuthSession).filter(AuthSession.user_id == user.id).delete()
+    db.commit()
+
+
 def destroy_other_sessions(db: OrmSession, user: User, request: Request):
     """Kill every session of the user except the one making the request."""
     token = request.cookies.get(cookie_name())
