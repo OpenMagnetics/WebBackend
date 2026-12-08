@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
+from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, Depends
 from app.backend.models import BugReportsTable, TelemetryTable
 from app.backend.models import BugReport
 from app.backend.mas_models import CoreShape
@@ -36,6 +36,7 @@ use_celery = ast.literal_eval(os.getenv('USE_CELERY', "True"))
 use_db = "OM_DB_ADDRESS" in os.environ
 
 
+from app.backend.accounts.ratelimit import limit
 from app.backend.accounts.routers import auth_router, designs_router, inventory_router, me_router, orgs_router, shares_router
 
 app = FastAPI()
@@ -83,7 +84,19 @@ def read_root():
     return {"Hello": "World"}
 
 
-@app.post("/report_bug", include_in_schema=False)
+# Anonymous write endpoints, limited per client IP (ABT #3490). Sized so a real
+# user never meets them, even several people behind one office NAT:
+# - a person files a bug report rarely: 10 per hour per IP;
+# - telemetry is not sent on a timer: the web app posts one event per user
+#   action (wizard submit/review, reaching a report page, each export, leaving
+#   the builder), i.e. a few per minute at the very most. 60 per minute and
+#   1000 per hour per IP leave an order of magnitude of headroom.
+REPORT_BUG_LIMIT = limit("report_bug", 10, 3600)
+TELEMETRY_MINUTE_LIMIT = limit("telemetry_minute", 60, 60)
+TELEMETRY_HOUR_LIMIT = limit("telemetry_hour", 1000, 3600)
+
+
+@app.post("/report_bug", include_in_schema=False, dependencies=[Depends(REPORT_BUG_LIMIT)])
 def report_bug(data: BugReport):
     data = data.dict()
 
@@ -266,7 +279,8 @@ def insert_telemetry_background(data, environment):
     )
 
 
-@app.post("/telemetry", include_in_schema=False)
+@app.post("/telemetry", include_in_schema=False,
+          dependencies=[Depends(TELEMETRY_MINUTE_LIMIT), Depends(TELEMETRY_HOUR_LIMIT)])
 async def telemetry(request: Request, background_tasks: BackgroundTasks):
     if use_db:
         data = await request.json()
