@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session as OrmSession
 
 from .. import emailer
 from ..db import get_db
-from ..models import Membership, Organization, User
+from ..models import Design, Membership, Organization, ShareLink, User
 from ..orgs import ROLE_RANK, get_org, membership_of, parse_uuid, require_role
 from ..ratelimit import limit
 from ..security import current_user
@@ -225,5 +225,15 @@ def remove_member(org_id: str, membership_id: str,
             and _count_owners(db, org_key) <= 1):
         raise HTTPException(status_code=409, detail="An organization needs at least one owner")
     membership.revoked_at = func.now()
+    if membership.user_id is not None:
+        # A person who leaves (or is removed) takes their share links on the
+        # org's designs with them; the designs stay with the org.
+        org_design_ids = db.query(Design.id).filter(Design.owner_org_id == org_key)
+        (db.query(ShareLink)
+         .filter(ShareLink.created_by == membership.user_id,
+                 ShareLink.kind == "design",
+                 ShareLink.design_id.in_(org_design_ids),
+                 ShareLink.revoked_at.is_(None))
+         .update({ShareLink.revoked_at: func.now()}, synchronize_session=False))
     db.commit()
     return {"status": "removed"}

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session as OrmSession
 
 from ..db import get_db
 from ..models import Design, DesignRevision, InventoryMount, InventoryPart, ShareLink, User
+from ..orgs import require_role
 from ..security import current_user
 from .designs import _get_own_design
 
@@ -107,10 +108,18 @@ def revoke_share(link_id: str, user: User = Depends(current_user), db: OrmSessio
     except ValueError:
         raise HTTPException(status_code=404, detail="Share link not found")
     link = (db.query(ShareLink)
-            .filter(ShareLink.id == key, ShareLink.created_by == user.id, ShareLink.revoked_at.is_(None))
+            .filter(ShareLink.id == key, ShareLink.revoked_at.is_(None))
             .one_or_none())
     if link is None:
         raise HTTPException(status_code=404, detail="Share link not found")
+    if link.created_by != user.id:
+        # The owner and admins of an org may revoke any link on an org design
+        # (require_role: 404 for non-members, 403 below admin). Anyone else
+        # cannot tell the link exists.
+        design = db.get(Design, link.design_id) if link.kind == "design" else None
+        if design is None or design.owner_org_id is None:
+            raise HTTPException(status_code=404, detail="Share link not found")
+        require_role(db, user.id, design.owner_org_id, "admin")
     link.revoked_at = func.now()
     db.commit()
     return {"status": "revoked"}
