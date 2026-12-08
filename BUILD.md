@@ -62,5 +62,10 @@ Optional user accounts (cloud-saved designs, settings sync) live in
   API runs fine but password reset returns 503.
 - Session cookie is `__Host-`-prefixed + Secure when `OM_ENV=production`
   (requires HTTPS), plain `om_session` otherwise.
+- The common-mode choke catalogue is private: `GET /catalog/cmcs` streams the
+  NDJSON file named by `OM_CMC_CATALOG_PATH` to signed-in users only (401
+  otherwise). The file is not in any repository; keep it outside the web root.
+  If the variable is unset or the file is missing, the route fails with 500.
 
-Tests: `pytest tests/test_accounts.py` (hits the real DB, self-cleaning).
+Tests: `pytest tests/test_accounts.py` (hits the real DB, self-cleaning);
+`pytest tests/test_catalog.py` needs no database.
