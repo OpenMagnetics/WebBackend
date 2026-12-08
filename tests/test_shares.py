@@ -138,3 +138,47 @@ def test_inventory_share_and_mount(alice, bob):
     assert anonymous.get(f"/share/i/{token}").status_code == 404
     context = bob.get("/inventory/context.json").json()
     assert context["context"] == {} and context["catalogRefs"] == {}
+
+
+def test_org_design_share_follows_the_edit_rule(mas_document):
+    """ABT #3494: POST /designs/{id}/share answered 404 for every org-owned
+    design. It now follows the rule that decides who may edit an org design
+    (designs._get_own_design, write=True): any org role but viewer may share
+    it, a viewer gets 403, a non-member 404."""
+    from app.backend.accounts.routers import orgs_router
+
+    def org_app():
+        app = make_app()
+        app.include_router(orgs_router)
+        return app
+
+    clients = {}
+    for role in ("owner", "member", "viewer", "outsider"):
+        clients[role] = TestClient(org_app())
+        email = f"pytest-share-org-{role}-{uuid.uuid4().hex[:10]}@example.com"
+        response = clients[role].post("/auth/register", json={"email": email, "password": "pytest-password-1"})
+        assert response.status_code == 200, response.text
+        clients[role].email = email
+    owner = clients["owner"]
+    org_id = owner.post("/orgs", json={"name": "Share Org", "slug": f"share-{uuid.uuid4().hex[:8]}"}).json()["id"]
+    try:
+        for role in ("member", "viewer"):
+            invitation = owner.post(f"/orgs/{org_id}/invitations",
+                                    json={"email": clients[role].email, "role": role}).json()
+            assert clients[role].post(f"/orgs/invitations/{invitation['id']}/accept").status_code == 200
+
+        design = owner.post(f"/designs?org={org_id}", json={"name": "Org trafo", "mas": mas_document}).json()
+
+        link = clients["member"].post(f"/designs/{design['id']}/share", json={})
+        assert link.status_code == 200, link.text
+        assert link.json()["design_name"] == "Org trafo"
+        shared = TestClient(make_app()).get(f"/share/d/{link.json()['token']}")
+        assert shared.status_code == 200, shared.text
+        assert shared.json()["mas"] == mas_document
+
+        assert clients["viewer"].post(f"/designs/{design['id']}/share", json={}).status_code == 403
+        assert clients["outsider"].post(f"/designs/{design['id']}/share", json={}).status_code == 404
+    finally:
+        owner.delete(f"/orgs/{org_id}")
+        for client in clients.values():
+            client.request("DELETE", "/me", json={"password": "pytest-password-1"})

@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session as OrmSession
 from ..db import get_db
 from ..models import Design, DesignRevision, InventoryMount, InventoryPart, ShareLink, User
 from ..security import current_user
+from .designs import _get_own_design
 
 router = APIRouter(tags=["shares"])
 
@@ -52,15 +53,9 @@ def _count_links(db: OrmSession, user: User) -> int:
 @router.post("/designs/{design_id}/share")
 def share_design(design_id: str, data: ShareDesignIn,
                  user: User = Depends(current_user), db: OrmSession = Depends(get_db)):
-    try:
-        key = uuid.UUID(design_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail="Design not found")
-    design = (db.query(Design)
-              .filter(Design.id == key, Design.owner_user_id == user.id, Design.deleted_at.is_(None))
-              .one_or_none())
-    if design is None:
-        raise HTTPException(status_code=404, detail="Design not found")
+    # Same rule as editing a design: the user's own, or an org design for any
+    # org role but viewer (viewers get 403, non-members 404). ABT #3494.
+    design = _get_own_design(db, user, design_id, write=True)
     if data.pinned_revision is not None:
         if db.get(DesignRevision, (design.id, data.pinned_revision)) is None:
             raise HTTPException(status_code=404, detail="Revision not found")
