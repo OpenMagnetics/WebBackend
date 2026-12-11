@@ -277,14 +277,34 @@ def insert_telemetry_background(data, environment):
         mas_version=data.get('mas_version'),
         result_count=data.get('result_count'),
         error_message=data.get('error_message'),
+        error_code=data.get('error_code'),
     )
+
+
+# What failed, as a fixed code the web sends with a failure event (ABT #3504). Queries group on this, never on
+# error_message, which is the engine's text for people and may change wording. A new kind of failure gets a new
+# code here and in WebSharedComponents/assets/js/telemetry.js (TELEMETRY_ERROR_CODES).
+TELEMETRY_ERROR_CODES = frozenset({
+    'ADVISER_NO_CANDIDATES',      # an adviser ran and proposed nothing (result_count 0)
+    'ADVISER_FAILED',             # an adviser threw
+    'WIZARD_RUN_FAILED',          # a wizard's Analytical / Simulated / Design Magnetic ended in an engine exception
+    'BUILDER_SIMULATION_FAILED',  # the Magnetic Builder / bench simulation was rejected by the engine
+    'BUILDER_WIND_FAILED',        # the Magnetic Builder / bench wind was rejected by the engine
+})
+TELEMETRY_ERROR_MESSAGE_MAX = 2000
 
 
 @app.post("/telemetry", include_in_schema=False,
           dependencies=[Depends(TELEMETRY_MINUTE_LIMIT), Depends(TELEMETRY_HOUR_LIMIT)])
 async def telemetry(request: Request, background_tasks: BackgroundTasks):
+    data = await request.json()
+    code = data.get('error_code')
+    if code is not None and code not in TELEMETRY_ERROR_CODES:
+        raise HTTPException(status_code=422, detail=f"Unknown telemetry error_code '{code}'")
+    message = data.get('error_message')
+    if message is not None:
+        data['error_message'] = str(message)[:TELEMETRY_ERROR_MESSAGE_MAX]
     if use_db:
-        data = await request.json()
         # The frontend build declares its environment (VITE_ENV). Trust it when
         # valid; otherwise fall back to the backend's own OM_ENV. Defaults to
         # production only as a last resort so untagged rows never masquerade as

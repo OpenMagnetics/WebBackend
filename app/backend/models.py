@@ -86,7 +86,7 @@ class TelemetryTable(Database):
 
     def record(self, session_id, event_type, source, stage=None, environment='production',
                app_version=None, mas_data=None, topology=None, mas_version=None,
-               result_count=None, error_message=None):
+               result_count=None, error_message=None, error_code=None):
         self.connect()
         try:
             with self.engine.begin() as conn:
@@ -116,10 +116,10 @@ class TelemetryTable(Database):
                 # 3. Append the event.
                 conn.execute(sqlalchemy.text(
                     "INSERT INTO telemetry.events "
-                    "(session_id, event_type, source, stage, design_id, result_count, error_message) "
-                    "VALUES (:sid, :etype, :src, :stage, :did, :rc, :err)"),
+                    "(session_id, event_type, source, stage, design_id, result_count, error_message, error_code) "
+                    "VALUES (:sid, :etype, :src, :stage, :did, :rc, :err, :code)"),
                     {"sid": session_id, "etype": event_type, "src": source, "stage": stage,
-                     "did": design_id, "rc": result_count, "err": error_message})
+                     "did": design_id, "rc": result_count, "err": error_message, "code": error_code})
         finally:
             self.disconnect()
 
