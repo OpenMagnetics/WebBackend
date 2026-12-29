@@ -16,8 +16,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session as OrmSession
 
 from ..db import get_db
-from ..models import Design, DesignRevision, InventoryMount, InventoryPart, ShareLink, User
-from ..orgs import require_role
+from ..models import Design, DesignRevision, InventoryMount, InventoryPart, Organization, ShareLink, User
+from ..orgs import membership_of, require_role, resolve_owner
 from ..security import current_user
 from .designs import _get_own_design
 
@@ -42,6 +42,8 @@ def _link_payload(link: ShareLink, db: OrmSession) -> dict:
     if link.kind == "design" and link.design_id is not None:
         design = db.get(Design, link.design_id)
         payload["design_name"] = design.name if design is not None else None
+    if link.kind == "inventory" and link.owner_org_id is not None:
+        payload["organization"] = db.get(Organization, link.owner_org_id).name
     return payload
 
 
@@ -77,13 +79,16 @@ def share_design(design_id: str, data: ShareDesignIn,
 
 
 @router.post("/inventory/share")
-def share_inventory(user: User = Depends(current_user), db: OrmSession = Depends(get_db)):
+def share_inventory(org: str | None = None, user: User = Depends(current_user), db: OrmSession = Depends(get_db)):
+    # An organization's inventory is made public by its owners and admins only (ABT #3869).
+    owner_user_id, owner_org_id, _role = resolve_owner(db, user, org, minimum="admin")
     if _count_links(db, user) >= MAX_LINKS_PER_USER:
         raise HTTPException(status_code=409, detail=f"Share-link limit reached ({MAX_LINKS_PER_USER})")
     link = ShareLink(
         token=secrets.token_urlsafe(16),
         kind="inventory",
-        owner_user_id=user.id,
+        owner_user_id=owner_user_id,
+        owner_org_id=owner_org_id,
         created_by=user.id,
     )
     db.add(link)
@@ -114,12 +119,16 @@ def revoke_share(link_id: str, user: User = Depends(current_user), db: OrmSessio
         raise HTTPException(status_code=404, detail="Share link not found")
     if link.created_by != user.id:
         # The owner and admins of an org may revoke any link on an org design
-        # (require_role: 404 for non-members, 403 below admin). Anyone else
-        # cannot tell the link exists.
-        design = db.get(Design, link.design_id) if link.kind == "design" else None
-        if design is None or design.owner_org_id is None:
+        # or on the org's inventory (require_role: 404 for non-members, 403
+        # below admin). Anyone else cannot tell the link exists.
+        if link.kind == "design":
+            design = db.get(Design, link.design_id)
+            org_id = design.owner_org_id if design is not None else None
+        else:
+            org_id = link.owner_org_id
+        if org_id is None:
             raise HTTPException(status_code=404, detail="Share link not found")
-        require_role(db, user.id, design.owner_org_id, "admin")
+        require_role(db, user.id, org_id, "admin")
     link.revoked_at = func.now()
     db.commit()
     return {"status": "revoked"}
@@ -163,21 +172,29 @@ def open_shared_design(token: str, response: Response, db: OrmSession = Depends(
     }
 
 
+def _inventory_owner(db: OrmSession, link: ShareLink) -> User | Organization | None:
+    """Whose parts an inventory link shows; None when the user or organization is gone."""
+    owner = (db.get(Organization, link.owner_org_id) if link.owner_org_id is not None
+             else db.get(User, link.owner_user_id))
+    return owner if owner is not None and owner.deleted_at is None else None
+
+
 @router.get("/share/i/{token}")
 def open_shared_inventory(token: str, response: Response, db: OrmSession = Depends(get_db)):
     link = _live_link(db, token, "inventory")
-    owner = db.get(User, link.owner_user_id) if link.owner_user_id is not None else None
-    if owner is None or owner.deleted_at is not None:
+    owner = _inventory_owner(db, link)
+    if owner is None:
         raise HTTPException(status_code=404, detail="The shared inventory no longer exists")
     parts = (db.query(InventoryPart)
-             .filter(InventoryPart.owner_user_id == owner.id,
+             .filter(InventoryPart.owner_org_id == owner.id if link.owner_org_id is not None
+                     else InventoryPart.owner_user_id == owner.id,
                      InventoryPart.deleted_at.is_(None),
                      InventoryPart.lifecycle == "approved")
              .order_by(InventoryPart.part_type, InventoryPart.name)
              .all())
     response.headers["Cache-Control"] = "public, max-age=60"
     return {
-        "owner": owner.display_name,
+        "owner": owner.name if link.owner_org_id is not None else owner.display_name,
         "parts": [{
             "part_type": p.part_type,
             "name": p.name,
@@ -195,6 +212,8 @@ def mount_shared_inventory(token: str, user: User = Depends(current_user), db: O
     link = _live_link(db, token, "inventory")
     if link.owner_user_id == user.id:
         raise HTTPException(status_code=422, detail="This is your own inventory")
+    if link.owner_org_id is not None and membership_of(db, user.id, link.owner_org_id) is not None:
+        raise HTTPException(status_code=422, detail="This is your organization's inventory, your designs already use it")
     existing = (db.query(InventoryMount)
                 .filter(InventoryMount.share_link_id == link.id,
                         InventoryMount.mounter_user_id == user.id,
@@ -227,14 +246,15 @@ def unmount_shared_inventory(token: str, user: User = Depends(current_user), db:
 
 @router.get("/me/mounts")
 def list_my_mounts(user: User = Depends(current_user), db: OrmSession = Depends(get_db)):
-    rows = (db.query(InventoryMount, ShareLink, User)
+    rows = (db.query(InventoryMount, ShareLink, User, Organization)
             .join(ShareLink, ShareLink.id == InventoryMount.share_link_id)
             .outerjoin(User, User.id == ShareLink.owner_user_id)
+            .outerjoin(Organization, Organization.id == ShareLink.owner_org_id)
             .filter(InventoryMount.mounter_user_id == user.id, InventoryMount.removed_at.is_(None))
             .all())
     return {"mounts": [{
         "token": link.token,
-        "owner": owner.display_name if owner is not None else None,
+        "owner": owner.display_name if owner is not None else org.name if org is not None else None,
         "revoked": link.revoked_at is not None,
         "mounted_at": mount.created_at.isoformat(),
-    } for mount, link, owner in rows]}
+    } for mount, link, owner, org in rows]}

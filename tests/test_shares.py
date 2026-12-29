@@ -256,3 +256,82 @@ def test_org_share_links_revoked_by_admins_and_on_leaving(mas_document):
         owner.delete(f"/orgs/{org_id}")
         for client in clients.values():
             client.request("DELETE", "/me", json={"password": "pytest-password-1"})
+
+
+def test_org_inventory_share(alice):
+    """ABT #3869: sharing an org's inventory published the user's personal
+    parts. The link now shows the org's approved parts, and only the owner and
+    admins may make it (Alf, 2026-12-29)."""
+    from app.backend.accounts.routers import orgs_router
+
+    def org_app():
+        app = make_app()
+        app.include_router(orgs_router)
+        return app
+
+    clients = {}
+    for role in ("owner", "admin", "librarian", "member", "viewer", "outsider"):
+        clients[role] = TestClient(org_app())
+        email = f"pytest-orginv-{role}-{uuid.uuid4().hex[:10]}@example.com"
+        response = clients[role].post("/auth/register", json={"email": email, "password": "pytest-password-1"})
+        assert response.status_code == 200, response.text
+        clients[role].email = email
+    owner, admin, outsider = clients["owner"], clients["admin"], clients["outsider"]
+    anonymous = TestClient(make_app())
+    org_id = owner.post("/orgs", json={"name": "Parts Org", "slug": f"parts-{uuid.uuid4().hex[:8]}"}).json()["id"]
+    try:
+        for role in ("admin", "librarian", "member", "viewer"):
+            invitation = owner.post(f"/orgs/{org_id}/invitations",
+                                    json={"email": clients[role].email, "role": role}).json()
+            assert clients[role].post(f"/orgs/invitations/{invitation['id']}/accept").status_code == 200
+
+        def add(client, name, query=""):
+            response = client.post(f"/inventory{query}",
+                                   json={"part_type": "core", "source": "catalog", "catalog_ref": name})
+            assert response.status_code == 200, response.text
+
+        def catalog_cores(client):
+            return client.get("/inventory/context.json").json()["catalogRefs"].get("cores", [])
+
+        add(admin, "Private Core")
+        add(owner, "Org Core", f"?org={org_id}")
+        add(clients["member"], "Proposed Core", f"?org={org_id}")   # not approved yet
+
+        for role, status in (("librarian", 403), ("member", 403), ("viewer", 403), ("outsider", 404)):
+            assert clients[role].post(f"/inventory/share?org={org_id}").status_code == status, role
+
+        link = admin.post(f"/inventory/share?org={org_id}")
+        assert link.status_code == 200, link.text
+        assert link.json()["organization"] == "Parts Org"
+        token = link.json()["token"]
+        shared = anonymous.get(f"/share/i/{token}").json()
+        assert shared["owner"] == "Parts Org"
+        assert [part["name"] for part in shared["parts"]] == ["Org Core"]
+
+        # the personal inventory still shares as before
+        personal = anonymous.get(f"/share/i/{admin.post('/inventory/share').json()['token']}").json()
+        assert [part["name"] for part in personal["parts"]] == ["Private Core"]
+
+        # mounting: an outsider designs with the org's parts, a member already does
+        assert clients["member"].post(f"/share/i/{token}/mount").status_code == 422
+        assert outsider.post(f"/share/i/{token}/mount").status_code == 200
+        assert catalog_cores(outsider) == ["Org Core"]
+        assert outsider.get("/me/mounts").json()["mounts"][0]["owner"] == "Parts Org"
+
+        # revoking: the org's owner and admins, nobody else
+        assert outsider.delete(f"/shares/{link.json()['id']}").status_code == 404
+        assert clients["librarian"].delete(f"/shares/{link.json()['id']}").status_code == 403
+        assert owner.delete(f"/shares/{link.json()['id']}").status_code == 200
+        assert anonymous.get(f"/share/i/{token}").status_code == 404
+        assert catalog_cores(outsider) == []
+
+        # an admin who leaves takes the link along
+        second = admin.post(f"/inventory/share?org={org_id}").json()["token"]
+        membership = next(m["id"] for m in owner.get(f"/orgs/{org_id}/members").json()["members"]
+                          if m["email"] == admin.email)
+        assert admin.delete(f"/orgs/{org_id}/members/{membership}").status_code == 200
+        assert anonymous.get(f"/share/i/{second}").status_code == 404
+    finally:
+        owner.delete(f"/orgs/{org_id}")
+        for client in clients.values():
+            client.request("DELETE", "/me", json={"password": "pytest-password-1"})

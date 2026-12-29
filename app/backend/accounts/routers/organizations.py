@@ -10,7 +10,7 @@ import re
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session as OrmSession
 
 from .. import emailer
@@ -227,12 +227,11 @@ def remove_member(org_id: str, membership_id: str,
     membership.revoked_at = func.now()
     if membership.user_id is not None:
         # A person who leaves (or is removed) takes their share links on the
-        # org's designs with them; the designs stay with the org.
+        # org's designs and inventory with them; those stay with the org.
         org_design_ids = db.query(Design.id).filter(Design.owner_org_id == org_key)
         (db.query(ShareLink)
          .filter(ShareLink.created_by == membership.user_id,
-                 ShareLink.kind == "design",
-                 ShareLink.design_id.in_(org_design_ids),
+                 or_(ShareLink.design_id.in_(org_design_ids), ShareLink.owner_org_id == org_key),
                  ShareLink.revoked_at.is_(None))
          .update({ShareLink.revoked_at: func.now()}, synchronize_session=False))
     db.commit()

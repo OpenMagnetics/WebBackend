@@ -16,7 +16,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session as OrmSession
 
 from ..db import get_db
@@ -295,7 +295,7 @@ def context_json(user: User = Depends(current_user), db: OrmSession = Depends(ge
     Only 'approved' parts are included (personal parts always are; the
     lifecycle matters once org inventories arrive). Inventories the user has
     MOUNTED via share links are folded in, so advisers can design with them."""
-    from ..models import InventoryMount, ShareLink
+    from ..models import InventoryMount, Organization, ShareLink
 
     parts = list(_own_parts(db, user)
                  .filter(InventoryPart.lifecycle == "approved")
@@ -312,16 +312,21 @@ def context_json(user: User = Depends(current_user), db: OrmSession = Depends(ge
                           InventoryPart.deleted_at.is_(None),
                           InventoryPart.lifecycle == "approved")
                   .all())
-    mounted_owner_ids = [owner_id for (owner_id,) in
-                         (db.query(ShareLink.owner_user_id)
-                          .join(InventoryMount, InventoryMount.share_link_id == ShareLink.id)
-                          .filter(InventoryMount.mounter_user_id == user.id,
-                                  InventoryMount.removed_at.is_(None),
-                                  ShareLink.revoked_at.is_(None))
-                          .all()) if owner_id is not None]
-    if mounted_owner_ids:
+    mounted = (db.query(ShareLink.owner_user_id, ShareLink.owner_org_id)
+               .join(InventoryMount, InventoryMount.share_link_id == ShareLink.id)
+               .outerjoin(Organization, Organization.id == ShareLink.owner_org_id)
+               .filter(InventoryMount.mounter_user_id == user.id,
+                       InventoryMount.removed_at.is_(None),
+                       ShareLink.revoked_at.is_(None),
+                       Organization.deleted_at.is_(None))
+               .all())
+    mounted_user_ids = [user_id for user_id, _ in mounted if user_id is not None]
+    # an org the user has joined since is already in
+    mounted_org_ids = [org_id for _, org_id in mounted if org_id is not None and org_id not in org_ids]
+    if mounted_user_ids or mounted_org_ids:
         parts += (db.query(InventoryPart)
-                  .filter(InventoryPart.owner_user_id.in_(mounted_owner_ids),
+                  .filter(or_(InventoryPart.owner_user_id.in_(mounted_user_ids),
+                              InventoryPart.owner_org_id.in_(mounted_org_ids)),
                           InventoryPart.deleted_at.is_(None),
                           InventoryPart.lifecycle == "approved")
                   .all())
